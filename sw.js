@@ -1,10 +1,10 @@
-const CACHE_NAME = 'magasin-v3';
+const CACHE_NAME = 'magasin-v4';
 const STATIC_ASSETS = ['./', 'index.html', 'app.js', 'manifest.json', 'icon.png'];
 
 self.addEventListener('install', event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(STATIC_ASSETS))
+      .then(cache => cache.addAll(STATIC_ASSETS.map(u => new Request(u, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
