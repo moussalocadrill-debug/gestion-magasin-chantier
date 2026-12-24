@@ -1,0 +1,594 @@
+'use strict';
+
+const $ = s => document.querySelector(s);
+const ls = localStorage;
+
+const STORES = {
+  articles: 'article_id',
+  stock_live: 'article_id',
+  listes_ref: 'k',
+  sync_queue: 'seq',
+  historique_local: 'tx_id'
+};
+
+let db;
+let M = { articles: [], stock_live: [], listes_ref: [], sync_queue: [], historique_local: [] };
+let tab = 'MAT_PIECE';
+let sub = 'STOCK';
+let cit = 'RED';
+let cat = 'CHANTIER';
+let ftype = 'SORTIE';
+let busy = false;
+let dirty = false;
+let tries = 0;
+let retryTimer = null;
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const today = () => new Date().toLocaleDateString('sv-SE');
+const uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+if (!ls.device_id) ls.device_id = 'IP-' + uid();
+
+// --- IndexedDB ---
+const openDB = () => new Promise((resolve, reject) => {
+  const req = indexedDB.open('magasin_chantier_db', 1);
+  req.onupgradeneeded = () => {
+    for (const [name, keyPath] of Object.entries(STORES)) {
+      if (!req.result.objectStoreNames.contains(name)) {
+        req.result.createObjectStore(name, {
+          keyPath,
+          autoIncrement: name === 'sync_queue'
+        });
+      }
+    }
+  };
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+
+const tx = (storeNames, fn) => new Promise((resolve, reject) => {
+  const t = db.transaction(storeNames, 'readwrite');
+  fn(name => t.objectStore(name));
+  t.oncomplete = resolve;
+  t.onerror = t.onabort = () => reject(t.error);
+});
+
+async function loadAll() {
+  for (const name of Object.keys(STORES)) {
+    await new Promise(resolve => {
+      const req = db.transaction(name, 'readonly').objectStore(name).getAll();
+      req.onsuccess = () => {
+        M[name] = req.result || [];
+        resolve();
+      };
+    });
+  }
+}
+
+async function saveSnapshot(data) {
+  await tx(['articles', 'stock_live', 'listes_ref', 'historique_local'], store => {
+    store('articles').clear();
+    (data.Articles || []).forEach(x => store('articles').put(x));
+
+    store('stock_live').clear();
+    (data.Stock_Live || []).forEach(x => store('stock_live').put(x));
+
+    store('listes_ref').clear();
+    const lr = data.Listes_Ref || {};
+    Object.keys(lr).forEach(k => store('listes_ref').put({ k, v: lr[k] }));
+
+    [...(data.Mouvements || []), ...(data.Carburant || [])].forEach(x => {
+      if (x && x.tx_id) store('historique_local').put(x);
+    });
+  });
+}
+
+// --- État réseau & Synchronisation ---
+const hasConfig = () => Boolean(ls.url && ls.token);
+const say = text => { $('#msg').textContent = text; };
+
+function updateStatusBar() {
+  $('#net').textContent = navigator.onLine ? '🟢 En ligne' : '🔴 Hors-ligne';
+  $('#pend').textContent = `En attente : ${(M.sync_queue || []).length}`;
+}
+
+async function sync(manual = false) {
+  if (busy || !hasConfig() || !navigator.onLine) {
+    return updateStatusBar();
+  }
+
+  busy = true;
+  clearTimeout(retryTimer);
+  say('Synchronisation en cours…');
+
+  try {
+    await loadAll();
+    const batch = M.sync_queue.slice(0, 30);
+    const isPost = batch.length > 0;
+    const url = isPost ? ls.url : `${ls.url}?token=${encodeURIComponent(ls.token)}`;
+
+    const res = await fetch(url, isPost ? {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ token: ls.token, ops: batch })
+    } : {});
+
+    const json = await res.json();
+    if (json.status !== 'ok') {
+      throw new Error(json.status === 'unauthorized' ? 'Code secret refusé' : (json.message || json.status));
+    }
+
+    await saveSnapshot(json.data);
+
+    const errors = [];
+    await tx(['sync_queue'], store => {
+      (json.results || []).forEach(r => {
+        const op = batch.find(o => o.row.tx_id === r.tx_id);
+        if (!op) return;
+        if (r.status === 'error') {
+          errors.push(r.note || r.tx_id);
+        } else {
+          store('sync_queue').delete(op.seq);
+        }
+      });
+    });
+
+    await loadAll();
+    tries = 0;
+
+    if (errors.length) {
+      say('Erreur serveur : ' + errors.join(', '));
+    } else {
+      say('Synchronisé à ' + new Date().toLocaleTimeString('fr-FR'));
+      if (M.sync_queue.length > 0) {
+        setTimeout(() => sync(false), 500);
+      }
+    }
+  } catch (err) {
+    say(`Échec synchro (${err.message}). Les saisies restent sauvegardées en local.`);
+    const delay = Math.min(300000, 5000 * Math.pow(2, tries++));
+    retryTimer = setTimeout(() => sync(false), delay);
+  }
+
+  busy = false;
+  updateStatusBar();
+  if (!dirty || (manual && sub === 'STOCK')) {
+    render();
+  }
+}
+
+// --- Données & Calcul optimiste du stock ---
+const pendingFor = sheet => M.sync_queue.filter(o => o.sheet === sheet);
+
+function getBranchArticles() {
+  const list = [...M.articles];
+  pendingFor('Mouvements').forEach(o => {
+    if (o.new_article && !list.some(x => x.article_id === o.new_article.article_id)) {
+      list.push(o.new_article);
+    }
+  });
+  return list.filter(a => a.branche === tab);
+}
+
+function computeStock(article) {
+  const live = M.stock_live.find(s => s.article_id === article.article_id) || {};
+  let totalEntree = Number(live.total_entree) || 0;
+  let totalSortie = Number(live.total_sortie) || 0;
+
+  pendingFor('Mouvements').forEach(({ row }) => {
+    if (row.article_id === article.article_id) {
+      if (row.type === 'ENTREE') totalEntree += Number(row.qte) || 0;
+      else totalSortie += Number(row.qte) || 0;
+    }
+  });
+
+  const initial = Number(article.stock_initial) || 0;
+  const actuel = initial + totalEntree - totalSortie;
+  const seuil = Number(article.seuil_alerte) || 0;
+
+  return { e: totalEntree, o: totalSortie, n: actuel, low: actuel <= seuil };
+}
+
+function getAllHistory() {
+  const map = new Map();
+  M.historique_local.forEach(r => map.set(r.tx_id, r));
+  M.sync_queue.forEach(o => {
+    if (o.row && o.row.tx_id && !map.has(o.row.tx_id)) {
+      map.set(o.row.tx_id, o.row);
+    }
+  });
+  return [...map.values()];
+}
+
+function getSuggestions(fieldKey) {
+  const refObj = Object.fromEntries(M.listes_ref.map(x => [x.k, x.v || []]));
+  const baseMap = {
+    chantier: refObj.Chantiers || [],
+    machine: refObj.Machines || [],
+    demandeur: refObj.Personnel_Chauffeurs || [],
+    livreur: refObj.Personnel_Chauffeurs || [],
+    beneficiaire: refObj.Personnel_Chauffeurs || []
+  };
+  const base = baseMap[fieldKey] || [];
+  const used = getAllHistory().map(r => r[fieldKey]);
+
+  return [...new Set([...base, ...used]
+    .map(v => String(v ?? '').trim())
+    .filter(v => v && v !== '-')
+  )].sort((a, b) => a.localeCompare(b));
+}
+
+// --- Composants UI ---
+const field = (name, label, extra = 'required', withList = true) => {
+  const listId = `dl-${name}`;
+  const datalist = withList
+    ? `<datalist id="${listId}">${getSuggestions(name).map(v => `<option value="${esc(v)}">`).join('')}</datalist>`
+    : '';
+  return `<label>${label}<input name="${name}" ${extra} ${withList ? `list="${listId}" autocomplete="off"` : ''}></label>${datalist}`;
+};
+
+const segmented = (key, current, options) =>
+  `<div class="row">${options.map(([val, text]) =>
+    `<button type="button" class="${val} ${val === current ? 'on' : ''}" data-${key}="${val}">${text}</button>`
+  ).join('')}</div>`;
+
+const numberField = (name, label) =>
+  field(name, label, 'required type="number" inputmode="decimal" min="0.01" step="any"', false);
+
+const formTail = () =>
+  field('date', 'Date', `required type="date" value="${today()}"`, false) +
+  field('commentaire', 'Commentaire (optionnel)', '', false) +
+  '<button class="go" type="submit">Enregistrer</button></form>';
+
+// --- Rendu principal ---
+function render() {
+  dirty = false;
+  updateStatusBar();
+
+  $('#nav').innerHTML = [
+    ['MAT_PIECE', 'Pièces'],
+    ['EPI', 'EPI'],
+    ['GAS', 'Gasoil']
+  ].map(([val, label]) =>
+    `<button type="button" class="${val === tab ? 'on' : ''}" data-tab="${val}">${label}</button>`
+  ).join('');
+
+  const main = $('#main');
+
+  if (!hasConfig()) {
+    main.innerHTML = `
+      <form id="setup">
+        <h2>Configuration initiale</h2>
+        <p style="font-size:14px;color:var(--muted)">Ces paramètres sont stockés uniquement sur cet iPhone (localStorage).</p>
+        ${field('url', 'URL du Web App Apps Script (…/exec)', 'required type="url" pattern="https://script\.google\.com/.*/exec" placeholder="https://script.google.com/macros/s/.../exec"', false)}
+        ${field('token', 'Code secret (SECRET_TOKEN)', 'required type="password"', false)}
+        <button class="go" type="submit">Connecter</button>
+      </form>`;
+    return;
+  }
+
+  if (tab === 'GAS') return renderFuel(main);
+
+  let html = segmented('sub', sub, [
+    ['STOCK', 'Stock Live'],
+    ['ENTREE', 'Entrée (+)'],
+    ['SORTIE', 'Sortie (-)']
+  ]);
+
+  if (sub === 'STOCK') {
+    main.innerHTML = html +
+      '<label>Rechercher<input id="q" type="search" placeholder="Désignation, taille (NQ, 42, XL…)"></label>' +
+      '<div id="list"></div>';
+    return renderStockList('');
+  }
+
+  const names = [...new Set(getBranchArticles().map(a => a.designation))].sort();
+  html += `
+    <form id="mv">
+      <label>Article
+        <select name="designation" required>
+          <option value="">Choisir…</option>
+          ${names.map(n => `<option>${esc(n)}</option>`).join('')}
+          ${sub === 'ENTREE' ? '<option value="+">➕ Créer un nouvel article</option>' : ''}
+        </select>
+      </label>
+      <div id="size-zone"></div>
+      ${numberField('qte', 'Quantité')}
+  `;
+
+  if (sub === 'SORTIE') {
+    if (tab === 'EPI') {
+      html += field('demandeur', 'Nom du bénéficiaire');
+    } else {
+      html += field('demandeur', 'Nom du Demandeur');
+      html += field('livreur', 'Nom du Livreur / Chauffeur');
+      html += field('machine', 'Machine / Sondeuse (ex: 140, CAROTE…)');
+    }
+  }
+
+  main.innerHTML = html + formTail();
+}
+
+function renderStockList(query) {
+  const q = query.trim().toLowerCase();
+  const filtered = getBranchArticles().filter(a =>
+    `${a.designation} ${a.taille}`.toLowerCase().includes(q)
+  );
+
+  $('#list').innerHTML = filtered.length
+    ? filtered.map(a => {
+        const s = computeStock(a);
+        return `
+          <div class="card ${s.low ? 'low' : ''}">
+            <div class="card-info">
+              <b>${esc(a.designation)}</b> <span style="color:var(--muted)">(${esc(a.taille)})</span>
+              <div class="card-meta">Entrée : ${s.e} &nbsp;|&nbsp; Sortie : ${s.o} ${esc(a.unite || '')}</div>
+              ${s.low ? '<span class="alert-pill">ALERTE STOCK</span>' : ''}
+            </div>
+            <div class="stock-num">${s.n}</div>
+          </div>`;
+      }).join('')
+    : '<p style="margin-top:16px;color:var(--muted)">Aucun article trouvé. Synchronisez ou créez une entrée.</p>';
+}
+
+function renderSizes(designation) {
+  const zone = $('#size-zone');
+  if (!zone) return;
+
+  if (designation === '+') {
+    zone.innerHTML =
+      field('nom', 'Nom du nouvel article', 'required', false) +
+      field('taille', 'Taille / type (STD, 42, NQ, HQ…)', 'required value="STD"', false) +
+      field('unite', 'Unité (Pcs, Paire, Kit…)', 'required value="Pcs"', false) +
+      field('seuil', 'Seuil d’alerte', 'required type="number" min="0" value="1"', false);
+  } else if (designation) {
+    const options = getBranchArticles().filter(a => a.designation === designation);
+    zone.innerHTML = `
+      <label>Taille / type
+        <select name="article_id" required>
+          ${options.map(a => {
+            const s = computeStock(a);
+            return `<option value="${esc(a.article_id)}">${esc(a.taille)} — reste ${s.n} ${esc(a.unite || '')}</option>`;
+          }).join('')}
+        </select>
+      </label>`;
+  } else {
+    zone.innerHTML = '';
+  }
+}
+
+function renderFuel(main) {
+  let html =
+    segmented('ftype', ftype, [['SORTIE', 'Distribution (-)'], ['ENTREE', 'Remplissage (+)']]) +
+    segmented('cit', cit, [['RED', 'Citerne RED'], ['BLEU', 'Citerne BLEU']]);
+
+  if (ftype === 'SORTIE') {
+    html += segmented('cat', cat, [
+      ['CHANTIER', 'Chantier / Machine'],
+      ['VEHICULE', 'Véhicule / Voiture']
+    ]);
+  }
+
+  html += '<form id="fuel">';
+  if (ftype === 'SORTIE' && cat === 'VEHICULE') {
+    html +=
+      field('matricule', 'Matricule du véhicule') +
+      field('beneficiaire', 'Propriétaire / Chauffeur') +
+      numberField('litres', 'Quantité en Litres') +
+      field('chantier', 'Chantier') +
+      field('km', 'Kilométrage (optionnel)', 'inputmode="numeric"', false);
+  } else {
+    html +=
+      field('beneficiaire', ftype === 'ENTREE' ? 'Réceptionné par' : 'Pris par') +
+      numberField('litres', 'Quantité en Litres') +
+      (ftype === 'SORTIE' ? field('chantier', 'Chantier') : '');
+  }
+  html += formTail();
+
+  // Résumé du jour
+  const todayOut = getAllHistory().filter(r =>
+    r.date === today() && r.type === 'SORTIE' && Number(r.litres) > 0
+  );
+
+  const summarizeBy = key => {
+    const sums = todayOut.reduce((acc, r) => {
+      const k = r[key] || '-';
+      acc[k] = (acc[k] || 0) + Number(r.litres);
+      return acc;
+    }, {});
+    const entries = Object.entries(sums);
+    return entries.length
+      ? entries.map(([name, val]) =>
+          `<div class="card"><div class="card-info"><b>${esc(name)}</b></div><div class="stock-num" style="font-size:20px">${val} L</div></div>`
+        ).join('')
+      : '<p style="font-size:14px;color:var(--muted)">Aucune distribution aujourd’hui.</p>';
+  };
+
+  main.innerHTML = html +
+    '<h3>Aujourd’hui par citerne</h3>' + summarizeBy('citerne') +
+    '<h3>Aujourd’hui par chantier</h3>' + summarizeBy('chantier');
+}
+
+// --- Soumission des formulaires ---
+async function handleSubmit(form) {
+  const values = Object.fromEntries(new FormData(form));
+  Object.keys(values).forEach(k => { values[k] = String(values[k] || '').trim(); });
+
+  if (form.id === 'setup') {
+    ls.url = values.url;
+    ls.token = values.token;
+    render();
+    return sync(true);
+  }
+
+  const base = {
+    tx_id: uid(),
+    date: values.date || today(),
+    commentaire: values.commentaire || '',
+    device_id: ls.device_id,
+    created_at: new Date().toISOString()
+  };
+
+  let op;
+  if (form.id === 'fuel') {
+    const isOut = ftype === 'SORTIE';
+    op = {
+      sheet: 'Carburant',
+      row: {
+        ...base,
+        citerne: cit,
+        type: ftype,
+        categorie: isOut ? cat : 'CHANTIER',
+        beneficiaire: values.beneficiaire,
+        matricule: values.matricule || '-',
+        litres: Number(values.litres),
+        chantier: values.chantier || '-',
+        km: values.km || '-'
+      }
+    };
+  } else {
+    let article;
+    let newArticle;
+
+    if (values.designation === '+') {
+      const des = values.nom.toUpperCase();
+      article = getBranchArticles().find(a =>
+        String(a.designation).toUpperCase() === des &&
+        String(a.taille).toUpperCase() === values.taille.toUpperCase()
+      );
+      if (!article) {
+        article = newArticle = {
+          article_id: `${tab === 'EPI' ? 'EPI' : 'MAT'}-${uid()}`,
+          branche: tab,
+          designation: des,
+          taille: values.taille,
+          unite: values.unite,
+          stock_initial: 0,
+          seuil_alerte: Number(values.seuil) || 0
+        };
+      }
+    } else {
+      article = getBranchArticles().find(a => a.article_id === values.article_id);
+    }
+
+    if (!article) throw new Error('Veuillez sélectionner un article.');
+
+    if (sub === 'SORTIE' && Number(values.qte) > computeStock(article).n) {
+      if (!confirm('Attention : quantité supérieure au stock actuel. Enregistrer quand même ?')) {
+        return;
+      }
+    }
+
+    op = {
+      sheet: 'Mouvements',
+      new_article: newArticle,
+      row: {
+        ...base,
+        branche: tab,
+        type: sub,
+        article_id: article.article_id,
+        designation: article.designation,
+        taille: article.taille,
+        qte: Number(values.qte),
+        demandeur: values.demandeur || '-',
+        livreur: values.livreur || '-',
+        machine: values.machine || '-'
+      }
+    };
+  }
+
+  await tx(['sync_queue'], store => store('sync_queue').add(op));
+  await loadAll();
+  render();
+  say('Enregistré en local ✔');
+  sync(false);
+}
+
+// --- Export CSV / Backup JSON ---
+function downloadOrShare(filename, content, mimeType) {
+  const file = new File([content], filename, { type: mimeType });
+  if (navigator.canShare?.({ files: [file] })) {
+    return navigator.share({ files: [file] }).catch(() => {});
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = filename;
+  a.click();
+}
+
+// --- Événements globaux ---
+document.addEventListener('submit', e => {
+  e.preventDefault();
+  handleSubmit(e.target).catch(err => say('Non enregistré : ' + err.message));
+});
+
+document.addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'q') return renderStockList(t.value);
+  dirty = true;
+
+  if (t.name === 'designation') {
+    renderSizes(t.value);
+  }
+
+  // Autocomplétion intelligente par matricule véhicule
+  if (t.name === 'matricule' && t.form) {
+    const val = t.value.trim().toUpperCase();
+    const last = getAllHistory()
+      .filter(r => r.matricule && String(r.matricule).toUpperCase() === val)
+      .sort((a, b) => String(b.created_at || b.date).localeCompare(String(a.created_at || a.date)))[0];
+    if (last) {
+      if (t.form.beneficiaire && !t.form.beneficiaire.value) t.form.beneficiaire.value = last.beneficiaire;
+      if (t.form.chantier && !t.form.chantier.value) t.form.chantier.value = last.chantier;
+    }
+  }
+});
+
+document.addEventListener('click', e => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  const d = btn.dataset;
+
+  if (d.tab) { tab = d.tab; sub = 'STOCK'; }
+  else if (d.sub) sub = d.sub;
+  else if (d.cit) cit = d.cit;
+  else if (d.cat) cat = d.cat;
+  else if (d.ftype) ftype = d.ftype;
+  else if (btn.id === 'sync') return sync(true);
+  else if (btn.id === 'cfg') {
+    if (confirm('Modifier l’URL du Web App et le code secret ?')) {
+      ls.removeItem('url');
+      ls.removeItem('token');
+      render();
+    }
+    return;
+  } else if (btn.id === 'bak') {
+    return downloadOrShare(`backup-magasin-${today()}.json`, JSON.stringify(M, null, 2), 'application/json');
+  } else if (btn.id === 'csv') {
+    const rows = getAllHistory();
+    const keys = [...new Set(rows.flatMap(Object.keys))];
+    const cell = v => `"${String(v ?? '').replace(/^([=+@]|-(?=.))/, "'$1").replace(/"/g, '""')}"`;
+    const csv = '\ufeff' + [keys, ...rows.map(r => keys.map(k => r[k]))].map(l => l.map(cell).join(';')).join('\n');
+    return downloadOrShare(`operations-magasin-${today()}.csv`, csv, 'text/csv');
+  } else {
+    return;
+  }
+
+  render();
+});
+
+window.addEventListener('online', () => sync(false));
+window.addEventListener('offline', updateStatusBar);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(false); });
+
+// --- Initialisation ---
+(async () => {
+  db = await openDB();
+  await loadAll();
+  render();
+  navigator.storage?.persist?.();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+  sync(false);
+})();
