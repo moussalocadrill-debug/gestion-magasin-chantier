@@ -245,12 +245,13 @@ function render() {
   dirty = false;
   updateStatusBar();
 
-  $('#nav').innerHTML = [
-    ['MAT_PIECE', 'Pièces'],
-    ['EPI', 'EPI'],
-    ['GAS', 'Gasoil']
-  ].map(([val, label]) =>
-    `<button type="button" class="${val === tab ? 'on' : ''}" data-tab="${val}">${label}</button>`
+  const icons = {
+    MAT_PIECE: '<circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M5 19l3-3M16 8l3-3"/>',
+    EPI: '<path d="M3 18h18M5 18v-3a7 7 0 0 1 14 0v3M10 8V5h4v3"/>',
+    GAS: '<path d="M4 21V4h10v17M2 21h14M4 10h10M14 8h3l3 3v7a2 2 0 0 1-4 0v-4h-2"/>'
+  };
+  $('#nav').innerHTML = [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI'], ['GAS', 'Gasoil']].map(([val, label]) =>
+    `<button type="button" class="${val === tab ? 'on' : ''}" data-tab="${val}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[val]}</svg>${label}</button>`
   ).join('');
 
   const main = $('#main');
@@ -309,26 +310,30 @@ function render() {
   main.innerHTML = html + formTail();
 }
 
+let onlyAlerts = false;
 function renderStockList(query) {
   const q = query.trim().toLowerCase();
-  const filtered = getBranchArticles().filter(a =>
-    `${a.designation} ${a.taille}`.toLowerCase().includes(q)
-  );
+  const all = getBranchArticles().map(a => ({ a, s: computeStock(a) }));
+  const alerts = all.filter(x => x.s.low).length;
+  if (!alerts) onlyAlerts = false;
+  const shown = all.filter(({ a, s }) =>
+    `${a.designation} ${a.taille}`.toLowerCase().includes(q) && (!onlyAlerts || s.low));
 
-  $('#list').innerHTML = filtered.length
-    ? filtered.map(a => {
-        const s = computeStock(a);
-        return `
-          <div class="card ${s.low ? 'low' : ''}">
-            <div class="card-info">
-              <b>${esc(a.designation)}</b> <span style="color:var(--muted)">(${esc(a.taille)})</span>
-              <div class="card-meta">Entrée : ${s.e} &nbsp;|&nbsp; Sortie : ${s.o} ${esc(a.unite || '')}</div>
-              ${s.low ? '<span class="alert-pill">ALERTE STOCK</span>' : ''}
-            </div>
-            <div class="stock-num">${s.n}</div>
-          </div>`;
-      }).join('')
-    : '<p style="margin-top:16px;color:var(--muted)">Aucun article trouvé. Synchronisez ou créez une entrée.</p>';
+  $('#list').innerHTML =
+    `<div class="tiles"><button type="button" class="tile ${onlyAlerts ? '' : 'on'}" data-f="0"><b>${all.length}</b>Tous les articles</button>` +
+    `<button type="button" class="tile ${alerts ? 'warn' : ''} ${onlyAlerts ? 'sel' : ''}" data-f="1"><b>${alerts}</b>En alerte</button></div>` +
+    (shown.map(({ a, s }) => `
+      <div class="card ${s.low ? 'low' : ''}">
+        <div class="info">
+          <b>${esc(a.designation)}</b> <span class="size">${esc(a.taille)}</span>
+          <div class="meta">Entrées ${s.e}, sorties ${s.o}</div>
+        </div>
+        <div class="qty">${s.n}<small>${s.n <= 0 ? 'Rupture' : s.low ? 'Stock bas' : esc(a.unite || '')}</small></div>
+      </div>`).join('') || '<p class="empty">Aucun article trouvé.</p>');
+
+  document.querySelectorAll('[data-f]').forEach(b => {
+    b.onclick = () => { onlyAlerts = b.dataset.f === '1'; renderStockList(query); };
+  });
 }
 
 function renderSizes(designation) {
@@ -390,23 +395,15 @@ function renderFuel(main) {
     r.date === today() && r.type === 'SORTIE' && Number(r.litres) > 0
   );
 
-  const summarizeBy = key => {
-    const sums = todayOut.reduce((acc, r) => {
-      const k = r[key] || '-';
-      acc[k] = (acc[k] || 0) + Number(r.litres);
-      return acc;
-    }, {});
-    const entries = Object.entries(sums);
-    return entries.length
-      ? entries.map(([name, val]) =>
-          `<div class="card"><div class="card-info"><b>${esc(name)}</b></div><div class="stock-num" style="font-size:20px">${val} L</div></div>`
-        ).join('')
-      : '<p style="font-size:14px;color:var(--muted)">Aucune distribution aujourd’hui.</p>';
-  };
+  const total = list => list.reduce((n, r) => n + Number(r.litres), 0);
+  const tiles = ['RED', 'BLEU'].map(c =>
+    `<div class="tile ${c}">Citerne ${c}<b>${total(todayOut.filter(r => r.citerne === c))} L</b></div>`).join('');
+  const sites = [...new Set(todayOut.map(r => String(r.chantier || '-')))].map(name =>
+    `<div class="card"><div class="info"><b>${esc(name)}</b></div><div class="qty">${total(todayOut.filter(r => String(r.chantier || '-') === name))}<small>litres</small></div></div>`).join('');
 
   main.innerHTML = html +
-    '<h3>Aujourd’hui par citerne</h3>' + summarizeBy('citerne') +
-    '<h3>Aujourd’hui par chantier</h3>' + summarizeBy('chantier');
+    '<h3>Distribué aujourd’hui</h3><div class="tiles">' + tiles + '</div>' +
+    '<h3>Par chantier</h3>' + (sites || '<p class="empty">Aucune distribution aujourd’hui.</p>');
 }
 
 // --- Soumission des formulaires ---
