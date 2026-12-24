@@ -74,6 +74,7 @@ async function saveSnapshot(data) {
     (data.Stock_Live || []).forEach(x => store('stock_live').put(x));
 
     store('listes_ref').clear();
+    if (data.full) store('historique_local').clear();
     const lr = data.Listes_Ref || {};
     Object.keys(lr).forEach(k => store('listes_ref').put({ k, v: lr[k] }));
 
@@ -160,14 +161,14 @@ async function sync(manual = false) {
 // --- Données & Calcul optimiste du stock ---
 const pendingFor = sheet => M.sync_queue.filter(o => o.sheet === sheet);
 
-function getBranchArticles() {
+function getBranchArticles(branch = tab) {
   const list = [...M.articles];
   pendingFor('Mouvements').forEach(o => {
     if (o.new_article && !list.some(x => x.article_id === o.new_article.article_id)) {
       list.push(o.new_article);
     }
   });
-  return list.filter(a => a.branche === tab);
+  return list.filter(a => a.branche === branch);
 }
 
 function computeStock(article) {
@@ -250,7 +251,9 @@ function render() {
     EPI: '<path d="M3 18h18M5 18v-3a7 7 0 0 1 14 0v3M10 8V5h4v3"/>',
     GAS: '<path d="M4 21V4h10v17M2 21h14M4 10h10M14 8h3l3 3v7a2 2 0 0 1-4 0v-4h-2"/>'
   };
-  $('#nav').innerHTML = [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI'], ['GAS', 'Gasoil']].map(([val, label]) =>
+  icons.RAP = '<path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/>';
+  icons.HIST = '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>';
+  $('#nav').innerHTML = [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI'], ['GAS', 'Gasoil'], ['RAP', 'Stock'], ['HIST', 'Historique']].map(([val, label]) =>
     `<button type="button" class="${val === tab ? 'on' : ''}" data-tab="${val}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[val]}</svg>${label}</button>`
   ).join('');
 
@@ -269,6 +272,9 @@ function render() {
   }
 
   if (tab === 'GAS') return renderFuel(main);
+  if (tab === 'RAP') return renderReport(main);
+  if (tab === 'HIST') return renderHistory(main);
+  if (sub === 'DETAIL') return renderDetail(main);
 
   let html = segmented('sub', sub, [
     ['STOCK', 'Stock Live'],
@@ -323,13 +329,13 @@ function renderStockList(query) {
     `<div class="tiles"><button type="button" class="tile ${onlyAlerts ? '' : 'on'}" data-f="0"><b>${all.length}</b>Tous les articles</button>` +
     `<button type="button" class="tile ${alerts ? 'warn' : ''} ${onlyAlerts ? 'sel' : ''}" data-f="1"><b>${alerts}</b>En alerte</button></div>` +
     (shown.map(({ a, s }) => `
-      <div class="card ${s.low ? 'low' : ''}">
+      <button type="button" data-art="${esc(a.article_id)}" class="card ${s.low ? 'low' : ''}">
         <div class="info">
           <b>${esc(a.designation)}</b> <span class="size">${esc(a.taille)}</span>
           <div class="meta">Entrées ${s.e}, sorties ${s.o}</div>
         </div>
         <div class="qty">${s.n}<small>${s.n <= 0 ? 'Rupture' : s.low ? 'Stock bas' : esc(a.unite || '')}</small></div>
-      </div>`).join('') || '<p class="empty">Aucun article trouvé.</p>');
+      </button>`).join('') || '<p class="empty">Aucun article trouvé.</p>');
 
   document.querySelectorAll('[data-f]').forEach(b => {
     b.onclick = () => { onlyAlerts = b.dataset.f === '1'; renderStockList(query); };
@@ -404,6 +410,71 @@ function renderFuel(main) {
   main.innerHTML = html +
     '<h3>Distribué aujourd’hui</h3><div class="tiles">' + tiles + '</div>' +
     '<h3>Par chantier</h3>' + (sites || '<p class="empty">Aucune distribution aujourd’hui.</p>');
+}
+
+// --- Historique, détail, rapport ---
+let sel = '', per = 'm', br = 'MAT_PIECE', hq = '';
+const PERIODS = [['w', '7 jours'], ['m', 'Ce mois'], ['all', 'Tout']];
+const inPeriod = (r, p) => {
+  if (p === 'all') return true;
+  if (p === 'm') return String(r.date).slice(0, 7) === today().slice(0, 7);
+  const d = new Date(); d.setDate(d.getDate() - 6);
+  return r.date >= d.toLocaleDateString('sv-SE') && r.date <= today();
+};
+const sum = (rows, type, key = 'qte') => rows.filter(r => r.type === type).reduce((n, r) => n + (Number(r[key]) || 0), 0);
+const newest = rows => [...rows].sort((x, y) => String(y.date + y.created_at).localeCompare(String(x.date + x.created_at)));
+const tile = (label, value) => `<div class="tile">${label}<b>${value}</b></div>`;
+
+function opList(rows, max = 100) {
+  const waiting = new Set(M.sync_queue.map(o => o.row.tx_id));
+  return newest(rows).slice(0, max).map(r => {
+    const fuel = Boolean(r.citerne), out = r.type === 'SORTIE';
+    const info = [r.demandeur || r.beneficiaire, r.machine, r.chantier, r.matricule, r.livreur && `livreur ${r.livreur}`, r.commentaire]
+      .filter(v => v && !String(v).endsWith('-')).join(', ');
+    return `<div class="card ${out ? 'low' : ''}"><div class="info"><b>${esc(fuel ? 'Gasoil ' + r.citerne : r.designation)}</b>${fuel ? '' : ` <span class="size">${esc(r.taille)}</span>`}
+      <div class="meta">${esc(info)}</div><div class="meta">${esc(String(r.date).split('-').reverse().join('/'))}${waiting.has(r.tx_id) ? ', en attente' : ''}</div></div>
+      <div class="qty">${out ? '−' : '+'}${esc(fuel ? r.litres : r.qte)}<small>${fuel ? 'litres' : out ? 'sortie' : 'entrée'}</small></div></div>`;
+  }).join('') || '<p class="empty">Aucune opération.</p>';
+}
+
+function renderDetail(main) {
+  const art = getBranchArticles().find(x => String(x.article_id) === sel);
+  if (!art) { sub = 'STOCK'; return render(); }
+  const s = computeStock(art);
+  const rows = getAllHistory().filter(r => String(r.article_id) === sel);
+  main.innerHTML = `<button type="button" class="back" data-sub="STOCK">‹ Retour</button>
+    <h2>${esc(art.designation)} <span class="size">${esc(art.taille)}</span></h2>
+    <div class="tiles">${tile('Stock initial', Number(art.stock_initial) || 0)}${tile('Reste', s.n)}${tile('Total entrées', s.e)}${tile('Total sorties', s.o)}
+    ${tile('Sorties 7 jours', sum(rows.filter(r => inPeriod(r, 'w')), 'SORTIE'))}${tile('Sorties ce mois', sum(rows.filter(r => inPeriod(r, 'm')), 'SORTIE'))}</div>
+    <div class="tiles"><button type="button" class="go in" data-go="ENTREE">+ Entrée</button><button type="button" class="go" data-go="SORTIE">− Sortie</button></div>
+    <h3>Historique</h3>${opList(rows, 50)}`;
+}
+
+function renderReport(main) {
+  const rows = getAllHistory().filter(r => inPeriod(r, per));
+  const fuel = rows.filter(r => r.citerne);
+  const lines = getBranchArticles(br).map(art => {
+    const mine = rows.filter(r => r.article_id === art.article_id), s = computeStock(art);
+    return { art, s, e: per === 'all' ? s.e : sum(mine, 'ENTREE'), o: per === 'all' ? s.o : sum(mine, 'SORTIE') };
+  }).sort((x, y) => y.o - x.o || x.art.designation.localeCompare(y.art.designation));
+  main.innerHTML = segmented('per', per, PERIODS) + segmented('br', br, [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI']]) +
+    `<div class="tiles">${tile('Quantité sortie', lines.reduce((n, l) => n + l.o, 0))}${tile('Quantité entrée', lines.reduce((n, l) => n + l.e, 0))}
+    ${tile('Gasoil RED (L)', sum(fuel.filter(r => r.citerne === 'RED'), 'SORTIE', 'litres'))}${tile('Gasoil BLEU (L)', sum(fuel.filter(r => r.citerne === 'BLEU'), 'SORTIE', 'litres'))}</div>
+    <h3>État du stock</h3><table><tr><th>Article</th><th>Initial</th><th>Entr.</th><th>Sort.</th><th>Reste</th></tr>${lines.map(({ art, s, e, o }) =>
+      `<tr class="${s.low ? 'low' : ''}"><td>${esc(art.designation)} <small>${esc(art.taille)}</small></td><td>${Number(art.stock_initial) || 0}</td><td>${e}</td><td>${o}</td><td><b>${s.n}</b></td></tr>`).join('')}</table>
+    <h3>Données</h3><div class="row"><button type="button" id="csv">Export CSV</button><button type="button" id="bak">Backup</button><button type="button" id="cfg">Réglages</button></div>`;
+}
+
+function renderHistory(main) {
+  main.innerHTML = segmented('per', per, PERIODS) +
+    `<label>Nom, article, machine, chantier ou matricule<input id="hq" type="search" value="${esc(hq)}"></label><div id="hist"></div>`;
+  filterHistory();
+}
+function filterHistory() {
+  const q = hq.trim().toLowerCase();
+  const rows = getAllHistory().filter(r => inPeriod(r, per) &&
+    [r.designation, r.taille, r.demandeur, r.beneficiaire, r.livreur, r.machine, r.chantier, r.matricule, r.citerne].join(' ').toLowerCase().includes(q));
+  $('#hist').innerHTML = `<div class="tiles">${tile('Articles sortis', sum(rows, 'SORTIE'))}${tile('Litres distribués', sum(rows, 'SORTIE', 'litres'))}</div>` + opList(rows);
 }
 
 // --- Soumission des formulaires ---
@@ -522,8 +593,16 @@ document.addEventListener('submit', e => {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'q') return renderStockList(t.value);
+  if (t.id === 'hq') { hq = t.value; return filterHistory(); }
   dirty = true;
 
+  if (t.name === 'demandeur') {
+    const name = t.value.trim().toLowerCase();
+    let box = $('#who');
+    if (!box) { box = document.createElement('div'); box.id = 'who'; t.form.append(box); }
+    const rows = getAllHistory().filter(r => String(r.demandeur).toLowerCase() === name);
+    box.innerHTML = name && rows.length ? '<h3>Déjà pris par cette personne</h3>' + opList(rows, 5) : '';
+  }
   if (t.name === 'designation') {
     renderSizes(t.value);
   }
@@ -546,7 +625,16 @@ document.addEventListener('click', e => {
   if (!btn) return;
   const d = btn.dataset;
 
-  if (d.tab) { tab = d.tab; sub = 'STOCK'; }
+  if (d.tab) { tab = d.tab; sub = 'STOCK'; scrollTo(0, 0); }
+  else if (d.per) per = d.per;
+  else if (d.br) br = d.br;
+  else if (d.art) { sel = d.art; sub = 'DETAIL'; scrollTo(0, 0); }
+  else if (d.go) {
+    const art = getBranchArticles().find(x => String(x.article_id) === sel);
+    sub = d.go; render(); scrollTo(0, 0);
+    $('[name=designation]').value = art.designation; renderSizes(art.designation);
+    $('[name=article_id]').value = art.article_id; dirty = true; return;
+  }
   else if (d.sub) sub = d.sub;
   else if (d.cit) cit = d.cit;
   else if (d.cat) cat = d.cat;

@@ -4,15 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Magasin">
-  <meta name="theme-color" content="#111111">
+  <meta name="theme-color" content="#ffffff">
   <link rel="apple-touch-icon" href="icon.png">
   <link rel="manifest" href="manifest.json">
   <title>Magasin Chantier</title>
   <style>
-:root{--bg:#eef1f2;--card:#fff;--fg:#0d171c;--mut:#52646c;--line:#d3dcdf;--head:#0f2a33;--acc:#ffb400;--bad:#c2101f;--ok:#0b7a43}
-@media(prefers-color-scheme:dark){:root{--bg:#081014;--card:#142127;--fg:#f4f7f8;--mut:#a3b4bb;--line:#2b3d45;--bad:#ff6470;--ok:#3ed07f}}
+:root{color-scheme:light;--bg:#f5f7f9;--card:#fff;--fg:#0d171c;--mut:#52646c;--line:#d3dcdf;--head:#fff;--acc:#ffb400;--bad:#c2101f;--ok:#0b7a43}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,sans-serif;padding:0 14px calc(100px + env(safe-area-inset-bottom))}
 header{position:sticky;top:0;z-index:5;margin:0 -14px;padding:calc(12px + env(safe-area-inset-top)) 14px 10px;background:var(--head);color:#fff;border-radius:0 0 20px 20px}
@@ -49,12 +48,22 @@ nav{position:fixed;left:0;right:0;bottom:0;z-index:5;display:flex;gap:6px;paddin
 nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:7px;border:0;border-radius:14px;background:none;color:var(--mut);font-size:12px;font-weight:700}
 nav .on{background:var(--head);color:var(--acc)}
 svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+header{margin:0 -14px;padding:calc(8px + env(safe-area-inset-top)) 14px 8px;color:var(--fg);border-bottom:1px solid var(--line);border-radius:0}
+h1{font-size:18px;white-space:nowrap}.chip{background:var(--bg)}
+#sync{min-height:40px;padding:0 14px;border:0;border-radius:10px;background:var(--acc);font-weight:700;font-size:14px}
+nav .on{background:#fff3cf;color:#7a5200}nav button{font-size:11px;padding:6px 0}
+.card{width:100%;text-align:left;border-width:0 0 0 5px;border-style:solid;box-shadow:0 1px 3px #0f2a3318;border-top-color:transparent}
+.card{border-left-color:var(--ok)}.card.low{border-left-color:var(--bad)}
+input,select,.tile,form,table{box-shadow:0 1px 3px #0f2a3318}
+.go.in{background:var(--ok);color:#fff}.back{border:0;background:none;padding:14px 0 0;font-weight:700}
+table{width:100%;border-collapse:collapse;background:#fff;font-size:13px;border-radius:12px}
+th,td{padding:9px 6px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}td small{color:var(--mut)}tr.low b{color:var(--bad)}
 </style>
 </head>
 <body>
 <header>
-<div class="bar"><h1>Magasin chantier</h1><span id="net" class="chip"></span><span id="pend" class="chip"></span></div>
-<div class="bar tools"><button id="sync" type="button">Synchroniser</button><button id="csv" type="button">CSV</button><button id="bak" type="button">Backup</button><button id="cfg" type="button">Réglages</button></div>
+<div class="bar"><h1>Magasin chantier</h1><button id="sync" type="button">Synchroniser</button></div>
+<div class="bar"><span id="net" class="chip"></span><span id="pend" class="chip"></span></div>
 <div id="msg" role="status"></div>
 </header>
 <main id="main"></main><nav id="nav"></nav>
