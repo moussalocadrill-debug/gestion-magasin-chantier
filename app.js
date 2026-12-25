@@ -111,8 +111,9 @@ async function sync(manual = false) {
     const res = await fetch(url, isPost ? {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ token: ls.token, ops: batch })
-    } : {});
+      body: JSON.stringify({ token: ls.token, ops: batch }),
+      signal: AbortSignal.timeout?.(60000)
+    } : { signal: AbortSignal.timeout?.(60000) });
 
     const json = await res.json();
     if (json.status !== 'ok') {
@@ -164,8 +165,9 @@ const pendingFor = sheet => M.sync_queue.filter(o => o.sheet === sheet);
 function getBranchArticles(branch = tab) {
   // Applique les renommages et suppressions pas encore synchronisés
   const edits = M.sync_queue.filter(o => o.art).map(o => o.art);
-  return baseArticles(branch).map(x => edits.reduce((art, e) =>
-    !art || String(art.article_id) !== e.id ? art : e.action === 'delete' ? null : { ...art, designation: e.designation, taille: e.taille }, x)).filter(Boolean);
+  return ['MAT_PIECE', 'EPI'].flatMap(baseArticles).map(x => edits.reduce((art, e) =>
+    !art || String(art.article_id) !== e.id ? art : e.action === 'delete' ? null : { ...art, ...e.fields }, x))
+    .filter(x => x && x.branche === branch);
 }
 function baseArticles(branch) {
   const list = [...M.articles];
@@ -261,8 +263,10 @@ function render() {
   icons.RAP = '<path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/>';
   icons.HIST = '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>';
   icons.PERS = '<circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 4-7 8-7s7 2 8 7"/>';
-  $('#nav').innerHTML = [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI'], ['GAS', 'Gasoil'], ['RAP', 'Stock'], ['HIST', 'Historique'], ['PERS', 'Personnes']].map(([val, label]) =>
-    `<button type="button" class="${val === tab ? 'on' : ''}" data-tab="${val}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[val]}</svg>${label}</button>`
+  icons.HOME = '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>';
+  icons.STOCK = '<path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10"/>';
+  $('#nav').innerHTML = [['HOME', 'Accueil', 'HOME'], ['MAT_PIECE', 'Stock', 'STOCK'], ['GAS', 'Gasoil', 'GAS'], ['HIST', 'Historique', 'HIST'], ['PERS', 'Personnes', 'PERS']].map(([val, label, icon]) =>
+    `<button type="button" class="${val === tab || (val === 'MAT_PIECE' && tab === 'EPI') ? 'on' : ''}" data-tab="${val}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[icon]}</svg>${label}</button>`
   ).join('');
 
   const main = $('#main');
@@ -280,16 +284,13 @@ function render() {
   }
 
   if (sub === 'DETAIL') return renderDetail(main);
+  if (tab === 'HOME') return renderHome(main);
   if (tab === 'GAS') return renderFuel(main);
   if (tab === 'PERS') return renderPeople(main);
-  if (tab === 'RAP') return renderReport(main);
   if (tab === 'HIST') return renderHistory(main);
 
-  let html = segmented('sub', sub, [
-    ['STOCK', 'Stock Live'],
-    ['ENTREE', 'Entrée (+)'],
-    ['SORTIE', 'Sortie (-)']
-  ]);
+  let html = segmented('tab', tab, [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI']]) +
+    segmented('sub', sub, [['STOCK', 'Articles'], ['ENTREE', '+ Entrée'], ['SORTIE', '− Sortie']]);
 
   if (sub === 'STOCK') {
     main.innerHTML = html +
@@ -331,25 +332,34 @@ function renderStockList(query) {
   const all = getBranchArticles().map(a => ({ a, s: computeStock(a) }));
   const alerts = all.filter(x => x.s.low).length;
   if (!alerts) onlyAlerts = false;
-  const shown = all.filter(({ a, s }) =>
-    `${a.designation} ${a.taille}`.toLowerCase().includes(q) && (!onlyAlerts || s.low));
-
+  const groups = {};
+  all.filter(({ a, s }) => `${a.designation} ${a.taille}`.toLowerCase().includes(q) && (!onlyAlerts || s.low))
+    .forEach(x => (groups[x.a.designation] = groups[x.a.designation] || []).push(x));
   $('#list').innerHTML =
-    `<div class="tiles"><button type="button" class="tile ${onlyAlerts ? '' : 'on'}" data-f="0"><b>${all.length}</b>Tous les articles</button>` +
-    `<button type="button" class="tile ${alerts ? 'warn' : ''} ${onlyAlerts ? 'sel' : ''}" data-f="1"><b>${alerts}</b>En alerte</button></div>` +
-    (shown.map(({ a, s }) => `
-      <button type="button" data-art="${esc(a.article_id)}" class="card ${s.low ? 'low' : ''}">
-        <div class="info">
-          <b>${esc(a.designation)}</b> <span class="size">${esc(a.taille)}</span>
-          <div class="meta">Entrées ${s.e}, sorties ${s.o}</div>
-        </div>
-        <div class="qty">${s.n}<small>${s.n <= 0 ? 'Rupture' : s.low ? 'Stock bas' : esc(a.unite || '')}</small></div>
-      </button>`).join('') || '<p class="empty">Aucun article trouvé.</p>');
-
+    `<div class="filters"><button type="button" class="${onlyAlerts ? '' : 'on'}" data-f="0">Tous ${all.length}</button><button type="button" class="${onlyAlerts ? 'on' : ''}" data-f="1">En alerte ${alerts}</button></div>` +
+    (Object.keys(groups).sort().map(name => `<div class="grp"><b>${esc(name)}</b><div class="chips">${groups[name].map(({ a, s }) =>
+      `<button type="button" data-art="${esc(a.article_id)}" class="${s.low ? 'low' : ''}">${esc(a.taille)}<strong>${s.n}</strong></button>`).join('')}</div></div>`).join('') ||
+      '<p class="empty">Aucun article trouvé.</p>');
   document.querySelectorAll('[data-f]').forEach(b => {
     b.onclick = () => { onlyAlerts = b.dataset.f === '1'; renderStockList(query); };
   });
 }
+
+function renderHome(main) {
+  const rows = getAllHistory();
+  const low = allArticles().map(a => ({ a, s: computeStock(a) })).filter(x => x.s.low);
+  const level = c => Math.round(sum(rows.filter(r => r.citerne === c), 'ENTREE', 'litres') - sum(rows.filter(r => r.citerne === c), 'SORTIE', 'litres'));
+  const act = (to, label, cls = '') => `<button type="button" class="act ${cls}" data-quick="${to}">${label}</button>`;
+  main.innerHTML = `<div class="tiles">${act('MAT_PIECE:SORTIE', '− Sortie pièce', 'main')}${act('EPI:SORTIE', '− Sortie EPI', 'main')}${act('GAS:STOCK', 'Gasoil')}${act('MAT_PIECE:ENTREE', '+ Entrée stock')}</div>
+    <div class="kpis"><div><b class="${low.length ? 'bad' : ''}">${low.length}</b>Alertes</div><div><b>${rows.filter(r => r.date === today()).length}</b>Aujourd’hui</div>
+    <div class="red"><b>${level('RED')}</b>L RED</div><div class="blue"><b>${level('BLEU')}</b>L BLEU</div></div>
+    <h3>Stock bas</h3><div class="list">${low.sort((x, y) => x.s.n - y.s.n).slice(0, 6).map(({ a, s }) =>
+      `<button type="button" data-art="${esc(a.article_id)}"><span>${esc(a.designation)} <small>${esc(a.taille)}</small></span><b class="bad">${s.n}</b></button>`).join('') || '<p class="empty">Aucune alerte.</p>'}</div>
+    ${low.length ? '<button type="button" class="link" data-order="1">Envoyer la liste à commander</button>' : ''}
+    <h3>Dernières opérations</h3>${opList(rows, 5)}
+    <h3>Données</h3><div class="row"><button type="button" id="csv">Export CSV</button><button type="button" id="bak">Backup</button><button type="button" id="cfg">Réglages</button></div>`;
+}
+tab = 'HOME';
 
 function renderSizes(designation) {
   const zone = $('#size-zone');
@@ -417,6 +427,10 @@ function renderFuel(main) {
     `<div class="card"><div class="info"><b>${esc(name)}</b></div><div class="qty">${total(todayOut.filter(r => String(r.chantier || '-') === name))}<small>litres</small></div></div>`).join('');
 
   main.innerHTML = html +
+    '<h3>Reste dans les citernes</h3><div class="tiles">' + ['RED', 'BLEU'].map(c => {
+      const mine = getAllHistory().filter(r => r.citerne === c);
+      return `<div class="tile ${c}">Citerne ${c}<b>${Math.round((sum(mine, 'ENTREE', 'litres') - sum(mine, 'SORTIE', 'litres')) * 100) / 100} L</b>remplissages moins sorties</div>`;
+    }).join('') + '</div>' +
     '<h3>Distribué aujourd’hui</h3><div class="tiles">' + tiles + '</div>' +
     '<h3>Par chantier</h3>' + (sites || '<p class="empty">Aucune distribution aujourd’hui.</p>') +
     '<h3>Historique gasoil</h3>' + dateBox() + '<div id="res"></div>';
@@ -461,13 +475,6 @@ function renderDetail(main) {
     <div class="tiles">${tile('Stock initial', Number(art.stock_initial) || 0)}${tile('Entrées', s.e)}${tile('Sorties', s.o)}${tile('Reste', s.n)}</div>
     <div class="tiles"><button type="button" class="go in" data-go="ENTREE">+ Ajouter stock</button><button type="button" class="go" data-go="SORTIE">− Sortie</button></div>
     <h3>Qui a pris cette pièce</h3>${dateBox()}<div id="res"></div>`;
-  refresh();
-}
-
-function renderReport(main) {
-  main.innerHTML = segmented('br', br, [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI']]) +
-    `<label>Rechercher une pièce<input id="hq" type="search" value="${esc(hq)}"></label><div id="res"></div>
-    <h3>Données</h3><div class="row"><button type="button" id="csv">Export CSV</button><button type="button" id="bak">Backup</button><button type="button" id="cfg">Réglages</button></div>`;
   refresh();
 }
 
@@ -539,29 +546,57 @@ async function removeOp(id) {
 async function editArticle(action) {
   const art = allArticles().find(x => String(x.article_id) === sel);
   if (!art) return;
-  let designation = String(art.designation), taille = String(art.taille);
   if (action === 'delete') {
     if (getAllHistory().some(r => String(r.article_id) === sel)) {
       return alert('Impossible : cette pièce a des entrées ou des sorties. Supprimez-les d’abord.');
     }
-    if (!confirm(`Voulez-vous vraiment supprimer la pièce ?\n${designation} ${taille}\nStock restant : ${computeStock(art).n}`)) return;
-  } else {
-    designation = (prompt('Nom de la pièce', designation) || '').trim().toUpperCase();
-    if (!designation) return;
-    taille = (prompt('Taille / type', taille) || '').trim();
-    if (!taille) return;
-    if (allArticles().some(x => String(x.article_id) !== sel && x.branche === art.branche &&
-        String(x.designation).toUpperCase() === designation && String(x.taille).toUpperCase() === taille.toUpperCase())) {
+    if (!confirm(`Voulez-vous vraiment supprimer la pièce ?\n${art.designation} ${art.taille}\nStock restant : ${computeStock(art).n}`)) return;
+    return queueEdit({ action, id: sel });
+  }
+  if ($('#edit')) return;
+  const input = (name, label, type = 'text') =>
+    `<label>${label}<input name="${name}" type="${type}" value="${esc(art[name])}" ${type === 'number' ? 'min="0" step="any"' : ''} required></label>`;
+  const form = document.createElement('form');
+  form.id = 'edit';
+  form.innerHTML = input('designation', 'Nom') + input('taille', 'Taille / type') + input('unite', 'Unité') +
+    input('stock_initial', 'Stock initial', 'number') + input('seuil_alerte', 'Seuil d’alerte', 'number') +
+    `<label>Catégorie<select name="branche"><option value="MAT_PIECE">Pièces</option><option value="EPI" ${art.branche === 'EPI' ? 'selected' : ''}>EPI</option></select></label>
+    <button class="go">Enregistrer les modifications</button><button type="button" class="back" data-back="edit">Annuler</button>`;
+  $('#main h2').after(form);
+  dirty = true;
+  form.onsubmit = e => {
+    e.preventDefault(); e.stopPropagation();
+    const v = Object.fromEntries(new FormData(form));
+    const fields = {
+      branche: v.branche, designation: v.designation.trim().toUpperCase(), taille: v.taille.trim(), unite: v.unite.trim(),
+      stock_initial: Number(v.stock_initial), seuil_alerte: Number(v.seuil_alerte)
+    };
+    if (!fields.designation || !fields.taille) return alert('Le nom et la taille sont obligatoires.');
+    if (allArticles().some(x => String(x.article_id) !== sel && x.branche === fields.branche &&
+        String(x.designation).toUpperCase() === fields.designation && String(x.taille).toUpperCase() === fields.taille.toUpperCase())) {
       return alert('Une autre pièce porte déjà ce nom et cette taille.');
     }
-  }
+    queueEdit({ action: 'update', id: sel, fields });
+  };
+}
+async function queueEdit(edit) {
   await tx(['sync_queue'], store => store('sync_queue').add({
-    sheet: 'Mouvements', art: { action, id: sel, designation, taille }, row: { tx_id: 'ART-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) }
+    sheet: 'Mouvements', art: edit, row: { tx_id: 'ART-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) }
   }));
   await loadAll();
-  if (action === 'delete') sub = 'STOCK';
+  if (edit.action === 'delete') sub = 'STOCK';
   render();
   sync();
+}
+
+// Liste des articles sous le seuil, à envoyer par WhatsApp
+function shareOrder() {
+  const lines = allArticles().map(x => ({ x, s: computeStock(x) })).filter(l => l.s.low)
+    .map(({ x, s }) => `- ${x.designation} (${x.taille}) : reste ${s.n}, seuil ${x.seuil_alerte}`);
+  if (!lines.length) return alert('Aucun article en alerte.');
+  const text = `À commander (${today().split('-').reverse().join('/')})\n${lines.join('\n')}`;
+  if (navigator.share) return navigator.share({ text }).catch(() => {});
+  location.href = 'https://wa.me/?text=' + encodeURIComponent(text);
 }
 
 // --- Personnes ---
@@ -744,9 +779,11 @@ document.addEventListener('click', e => {
   if (d.tab) { tab = d.tab; sub = 'STOCK'; hq = dq = who = ''; scrollTo(0, 0); }
   else if (d.kind) kind = d.kind;
   else if (d.del) return removeOp(d.del);
+  else if (d.quick) { [tab, sub] = d.quick.split(':'); scrollTo(0, 0); }
   else if (d.ren) return editArticle('rename');
   else if (d.rm) return editArticle('delete');
-  else if (d.back) sub = 'STOCK';
+  else if (d.order) return shareOrder();
+  else if (d.back) { if (d.back !== 'edit') sub = 'STOCK'; }
   else if (d.br) br = d.br;
   else if (d.art) { sel = d.art; sub = 'DETAIL'; dq = ''; scrollTo(0, 0); }
   else if (d.go) {
