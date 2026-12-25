@@ -194,10 +194,11 @@ function getAllHistory() {
   const map = new Map();
   M.historique_local.forEach(r => map.set(r.tx_id, r));
   M.sync_queue.forEach(o => {
-    if (o.row && o.row.tx_id && !map.has(o.row.tx_id)) {
+    if (!o.delete && o.row && o.row.tx_id && !map.has(o.row.tx_id)) {
       map.set(o.row.tx_id, o.row);
     }
   });
+  M.sync_queue.forEach(o => o.delete && map.delete(o.delete));
   return [...map.values()];
 }
 
@@ -253,7 +254,8 @@ function render() {
   };
   icons.RAP = '<path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/>';
   icons.HIST = '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>';
-  $('#nav').innerHTML = [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI'], ['GAS', 'Gasoil'], ['RAP', 'Stock'], ['HIST', 'Historique']].map(([val, label]) =>
+  icons.PERS = '<circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 4-7 8-7s7 2 8 7"/>';
+  $('#nav').innerHTML = [['MAT_PIECE', 'Pièces'], ['EPI', 'EPI'], ['GAS', 'Gasoil'], ['RAP', 'Stock'], ['HIST', 'Historique'], ['PERS', 'Personnes']].map(([val, label]) =>
     `<button type="button" class="${val === tab ? 'on' : ''}" data-tab="${val}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[val]}</svg>${label}</button>`
   ).join('');
 
@@ -273,6 +275,7 @@ function render() {
 
   if (sub === 'DETAIL') return renderDetail(main);
   if (tab === 'GAS') return renderFuel(main);
+  if (tab === 'PERS') return renderPeople(main);
   if (tab === 'RAP') return renderReport(main);
   if (tab === 'HIST') return renderHistory(main);
 
@@ -312,7 +315,8 @@ function render() {
     }
   }
 
-  main.innerHTML = html + formTail();
+  main.innerHTML = html + formTail() + '<h3>Dernières opérations</h3>' +
+    opList(getAllHistory().filter(r => r.branche === tab && r.type === sub), 10);
 }
 
 let onlyAlerts = false;
@@ -437,7 +441,7 @@ function opList(rows, max = 100) {
       .filter(v => v && !String(v).endsWith('-')).join(', ');
     return `<div class="card ${out ? 'low' : ''}"><div class="info"><b>${esc(fuel ? 'Gasoil ' + r.citerne : r.designation)}</b>${fuel ? '' : ` <span class="size">${esc(r.taille)}</span>`}
       <div class="meta">${esc(info)}</div><div class="meta">${esc(String(r.date).split('-').reverse().join('/'))}${waiting.has(r.tx_id) ? ', en attente' : ''}</div></div>
-      <div class="qty">${out ? '−' : '+'}${esc(fuel ? r.litres : r.qte)}<small>${fuel ? 'litres' : out ? 'sortie' : 'entrée'}</small></div></div>`;
+      <div class="qty">${out ? '−' : '+'}${esc(fuel ? r.litres : r.qte)}<small>${fuel ? 'litres' : out ? 'sortie' : 'entrée'}</small><details class="more"><summary aria-label="Options">⋮</summary><button type="button" data-del="${esc(r.tx_id)}">Supprimer</button></details></div></div>`;
   }).join('') || '<p class="empty">Aucune opération.</p>';
 }
 
@@ -481,6 +485,8 @@ function refresh() {
   if (sub === 'DETAIL') {
     const rows = history.filter(r => String(r.article_id) === sel);
     box.innerHTML = `<div class="tiles">${tile('Sorti sur la période', sum(rows, 'SORTIE'))}${tile('Entré sur la période', sum(rows, 'ENTREE'))}</div>` + opList(rows, 500);
+  } else if (tab === 'PERS') {
+    box.innerHTML = peopleResult(history);
   } else if (tab === 'GAS') {
     const rows = history.filter(r => r.citerne);
     box.innerHTML = `<div class="tiles">${fuelTotals(rows)}</div>` + opList(rows, 500);
@@ -499,6 +505,51 @@ function refresh() {
       [r.designation, r.taille, r.demandeur, r.beneficiaire, r.livreur, r.machine, r.chantier, r.matricule, r.citerne].join(' ').toLowerCase().includes(q));
     box.innerHTML = `<div class="tiles">${tile('Pièces et EPI sortis', sum(rows, 'SORTIE'))}${tile('Opérations', rows.length)}${fuelTotals(rows)}</div>` + opList(rows, 500);
   }
+}
+
+// --- Suppression d’une saisie ---
+async function removeOp(id) {
+  const r = getAllHistory().find(x => x.tx_id === id);
+  if (!r) return;
+  const what = r.citerne ? `Gasoil ${r.citerne}, ${r.litres} L` : `${r.designation} ${r.taille}, ${r.qte}`;
+  if (!confirm(`Voulez-vous vraiment supprimer cette ${r.type === 'SORTIE' ? 'sortie' : 'entrée'} ?\n${what}, ${r.demandeur || r.beneficiaire || ''}`)) return;
+  const sheet = r.citerne ? 'Carburant' : 'Mouvements';
+  const mine = M.sync_queue.find(o => !o.delete && o.row.tx_id === id);
+  // Un nouvel article encore utilisé par une autre saisie en attente doit être conservé
+  const heir = mine?.new_article && M.sync_queue.find(o => o !== mine && !o.delete && o.row.article_id === r.article_id);
+  await tx(['sync_queue', 'historique_local'], store => {
+    if (heir) store('sync_queue').put({ ...heir, new_article: mine.new_article });
+    if (mine) store('sync_queue').delete(mine.seq);
+    // qte négative = correction immédiate du stock affiché (0 si la saisie n’était pas encore envoyée)
+    store('sync_queue').add({ sheet, delete: id, row: { tx_id: 'DEL-' + id, article_id: r.article_id, type: r.type, qte: mine ? 0 : -r.qte } });
+  });
+  await loadAll();
+  render();
+  sync();
+}
+
+// --- Personnes ---
+let who = '';
+function renderPeople(main) {
+  const names = [...new Set(getAllHistory().map(r => String(r.demandeur || r.beneficiaire || '').trim()).filter(v => v && !v.endsWith('-')))].sort();
+  main.innerHTML = `<label>Nom de la personne<input id="who-q" list="people" value="${esc(who)}" autocomplete="off"></label>
+    <datalist id="people">${names.map(n => `<option value="${esc(n)}">`).join('')}</datalist>${dateBox()}<div id="res"></div>`;
+  refresh();
+}
+function peopleResult(history) {
+  const q = who.trim().toLowerCase();
+  if (!q) return '<p class="empty">Écrivez un nom pour voir tout ce qu’il a pris.</p>';
+  const rows = history.filter(r => r.type === 'SORTIE' && String(r.demandeur || r.beneficiaire || '').toLowerCase().includes(q));
+  const totals = {};
+  rows.forEach(r => {
+    const key = `${r.demandeur || r.beneficiaire} : ${r.citerne ? 'Gasoil (litres)' : r.designation + ' ' + r.taille}`;
+    totals[key] = totals[key] || { n: 0, last: '' };
+    totals[key].n += Number(r.citerne ? r.litres : r.qte) || 0;
+    if (r.date > totals[key].last) totals[key].last = r.date;
+  });
+  const lines = Object.entries(totals).map(([name, t]) =>
+    `<div class="card"><div class="info"><b>${esc(name)}</b><div class="meta">Dernière fois : ${esc(t.last.split('-').reverse().join('/'))}</div></div><div class="qty">${t.n}</div></div>`).join('');
+  return rows.length ? '<h3>Total pris</h3>' + lines + '<h3>Détail</h3>' + opList(rows, 500) : '<p class="empty">Rien trouvé pour ce nom.</p>';
 }
 
 // --- Soumission des formulaires ---
@@ -617,6 +668,7 @@ document.addEventListener('submit', e => {
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'q') return renderStockList(t.value);
+  if (t.id === 'who-q') { who = t.value; dirty = true; return refresh(); }
   if (t.id === 'hq' || t.id === 'dq') {
     if (t.id === 'hq') hq = t.value; else dq = t.value;
     dirty = true;
@@ -653,8 +705,9 @@ document.addEventListener('click', e => {
   if (!btn) return;
   const d = btn.dataset;
 
-  if (d.tab) { tab = d.tab; sub = 'STOCK'; hq = dq = ''; scrollTo(0, 0); }
+  if (d.tab) { tab = d.tab; sub = 'STOCK'; hq = dq = who = ''; scrollTo(0, 0); }
   else if (d.kind) kind = d.kind;
+  else if (d.del) return removeOp(d.del);
   else if (d.back) sub = 'STOCK';
   else if (d.br) br = d.br;
   else if (d.art) { sel = d.art; sub = 'DETAIL'; dq = ''; scrollTo(0, 0); }

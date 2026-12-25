@@ -1,4 +1,4 @@
-const CACHE_NAME = 'magasin-v4';
+const CACHE_NAME = 'magasin-v6';
 const STATIC_ASSETS = ['./', 'index.html', 'app.js', 'manifest.json', 'icon.png'];
 
 self.addEventListener('install', event => {
