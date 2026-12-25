@@ -162,6 +162,12 @@ async function sync(manual = false) {
 const pendingFor = sheet => M.sync_queue.filter(o => o.sheet === sheet);
 
 function getBranchArticles(branch = tab) {
+  // Applique les renommages et suppressions pas encore synchronisés
+  const edits = M.sync_queue.filter(o => o.art).map(o => o.art);
+  return baseArticles(branch).map(x => edits.reduce((art, e) =>
+    !art || String(art.article_id) !== e.id ? art : e.action === 'delete' ? null : { ...art, designation: e.designation, taille: e.taille }, x)).filter(Boolean);
+}
+function baseArticles(branch) {
   const list = [...M.articles];
   pendingFor('Mouvements').forEach(o => {
     if (o.new_article && !list.some(x => x.article_id === o.new_article.article_id)) {
@@ -194,7 +200,7 @@ function getAllHistory() {
   const map = new Map();
   M.historique_local.forEach(r => map.set(r.tx_id, r));
   M.sync_queue.forEach(o => {
-    if (!o.delete && o.row && o.row.tx_id && !map.has(o.row.tx_id)) {
+    if (!o.delete && !o.art && o.row && o.row.tx_id && !map.has(o.row.tx_id)) {
       map.set(o.row.tx_id, o.row);
     }
   });
@@ -451,6 +457,7 @@ function renderDetail(main) {
   const s = computeStock(art);
   main.innerHTML = `<button type="button" class="back" data-back="1">‹ Retour</button>
     <h2>${esc(art.designation)} <span class="size">${esc(art.taille)}</span></h2>
+    <details class="more"><summary aria-label="Options de la pièce">⋮</summary><button type="button" class="ren" data-ren="1">Modifier le nom</button> <button type="button" data-rm="1">Supprimer la pièce</button></details>
     <div class="tiles">${tile('Stock initial', Number(art.stock_initial) || 0)}${tile('Entrées', s.e)}${tile('Sorties', s.o)}${tile('Reste', s.n)}</div>
     <div class="tiles"><button type="button" class="go in" data-go="ENTREE">+ Ajouter stock</button><button type="button" class="go" data-go="SORTIE">− Sortie</button></div>
     <h3>Qui a pris cette pièce</h3>${dateBox()}<div id="res"></div>`;
@@ -524,6 +531,35 @@ async function removeOp(id) {
     store('sync_queue').add({ sheet, delete: id, row: { tx_id: 'DEL-' + id, article_id: r.article_id, type: r.type, qte: mine ? 0 : -r.qte } });
   });
   await loadAll();
+  render();
+  sync();
+}
+
+// --- Modifier / supprimer une pièce ---
+async function editArticle(action) {
+  const art = allArticles().find(x => String(x.article_id) === sel);
+  if (!art) return;
+  let designation = String(art.designation), taille = String(art.taille);
+  if (action === 'delete') {
+    if (getAllHistory().some(r => String(r.article_id) === sel)) {
+      return alert('Impossible : cette pièce a des entrées ou des sorties. Supprimez-les d’abord.');
+    }
+    if (!confirm(`Voulez-vous vraiment supprimer la pièce ?\n${designation} ${taille}\nStock restant : ${computeStock(art).n}`)) return;
+  } else {
+    designation = (prompt('Nom de la pièce', designation) || '').trim().toUpperCase();
+    if (!designation) return;
+    taille = (prompt('Taille / type', taille) || '').trim();
+    if (!taille) return;
+    if (allArticles().some(x => String(x.article_id) !== sel && x.branche === art.branche &&
+        String(x.designation).toUpperCase() === designation && String(x.taille).toUpperCase() === taille.toUpperCase())) {
+      return alert('Une autre pièce porte déjà ce nom et cette taille.');
+    }
+  }
+  await tx(['sync_queue'], store => store('sync_queue').add({
+    sheet: 'Mouvements', art: { action, id: sel, designation, taille }, row: { tx_id: 'ART-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) }
+  }));
+  await loadAll();
+  if (action === 'delete') sub = 'STOCK';
   render();
   sync();
 }
@@ -708,6 +744,8 @@ document.addEventListener('click', e => {
   if (d.tab) { tab = d.tab; sub = 'STOCK'; hq = dq = who = ''; scrollTo(0, 0); }
   else if (d.kind) kind = d.kind;
   else if (d.del) return removeOp(d.del);
+  else if (d.ren) return editArticle('rename');
+  else if (d.rm) return editArticle('delete');
   else if (d.back) sub = 'STOCK';
   else if (d.br) br = d.br;
   else if (d.art) { sel = d.art; sub = 'DETAIL'; dq = ''; scrollTo(0, 0); }
